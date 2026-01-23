@@ -19,15 +19,15 @@ from vllm.multimodal.cache import (
     MultiModalReceiverCache,
     ShmObjectStoreReceiverCache,
     ShmObjectStoreSenderCache,
-    engine_receiver_cache_from_config,
-    processor_cache_from_config,
 )
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
     MultiModalSharedField,
+    PlaceholderRange,
 )
 from vllm.multimodal.processing import PromptInsertion
 from vllm.utils.mem_constants import GiB_bytes, MiB_bytes
@@ -130,10 +130,10 @@ def _compare_caches(
     n_iter: int = 100,
     seed: int = 0,
 ):
-    cache_0_p0 = processor_cache_from_config(config_0, MULTIMODAL_REGISTRY)
-    cache_0_p1 = engine_receiver_cache_from_config(config_0, MULTIMODAL_REGISTRY)
-    cache_1_p0 = processor_cache_from_config(config_1, MULTIMODAL_REGISTRY)
-    cache_1_p1 = engine_receiver_cache_from_config(config_1, MULTIMODAL_REGISTRY)
+    cache_0_p0 = MULTIMODAL_REGISTRY.processor_cache_from_config(config_0)
+    cache_0_p1 = MULTIMODAL_REGISTRY.engine_receiver_cache_from_config(config_0)
+    cache_1_p0 = MULTIMODAL_REGISTRY.processor_cache_from_config(config_1)
+    cache_1_p1 = MULTIMODAL_REGISTRY.engine_receiver_cache_from_config(config_1)
 
     cache_size_gb = max(
         config_0.model_config.multimodal_config.mm_processor_cache_gb,
@@ -283,7 +283,7 @@ def _run_test_cache_eviction_lru(
         item_tuple = (request1_items[h], []) if not is_cached else None
         print(f"Request 1: key={h} | cached={is_cached}")
 
-        p0_cache.get_and_update_item(item_tuple, h)
+        p0_cache.get_and_update_item(h, item_tuple, h)
 
     ###########################
     # Process request 1 for P1 Cache
@@ -293,7 +293,7 @@ def _run_test_cache_eviction_lru(
         p1_cache.touch_receiver_cache_item(mm_hash)
 
     for h in request1_hashes:
-        p1_cache.get_and_update_item(request1_items[h], h)
+        p1_cache.get_and_update_item(h, request1_items[h], h)
 
     expected_hashes = ["image_A", "image_B", "image_C"]
     assert list(p0_cache._cache.order) == expected_hashes
@@ -317,7 +317,7 @@ def _run_test_cache_eviction_lru(
         item_tuple = (request2_items[h], []) if not is_cached else None
         print(f"Request 2: key={h} | cached={is_cached}")
 
-        p0_cache.get_and_update_item(item_tuple, h)
+        p0_cache.get_and_update_item(h, item_tuple, h)
 
     ###########################
     # Process request 2 for P1 Cache
@@ -328,7 +328,7 @@ def _run_test_cache_eviction_lru(
         p1_cache.touch_receiver_cache_item(mm_hash)
 
     for h in request2_hashes:
-        p1_cache.get_and_update_item(request2_items[h], h)
+        p1_cache.get_and_update_item(h, request2_items[h], h)
 
     expected_hashes = ["image_D", "image_E", "image_A", "image_C"]
     assert list(p0_cache._cache.order) == expected_hashes
@@ -408,7 +408,7 @@ def _run_test_cache_eviction_shm(
         item_tuple = (request1_items[h], []) if not is_cached else None
         print(f"Request 1: key={h} | cached={is_cached}")
 
-        p0_result = p0_cache.get_and_update_item(item_tuple, h)
+        p0_result = p0_cache.get_and_update_item(h, item_tuple, h)
         # Only get mm item, ignore prompt update result
         request1_items_p0_result.append(p0_result[0])
 
@@ -420,7 +420,7 @@ def _run_test_cache_eviction_shm(
         p1_cache.touch_receiver_cache_item(mm_hash, mm_item)
 
     for mm_hash, mm_item in zip(request1_hashes, request1_items_p0_result):
-        p1_cache.get_and_update_item(mm_item, mm_hash)
+        p1_cache.get_and_update_item(mm_hash, mm_item, mm_hash)
 
     expected_hashes = ["image_A", "image_B", "image_C"]
     assert list(p0_cache._shm_cache.key_index.keys()) == expected_hashes
@@ -446,7 +446,7 @@ def _run_test_cache_eviction_shm(
         item_tuple = (request2_items[h], []) if not is_cached else None
         print(f"Request 2: key={h} | cached={is_cached}")
 
-        p0_result = p0_cache.get_and_update_item(item_tuple, h)
+        p0_result = p0_cache.get_and_update_item(h, item_tuple, h)
         # Only get mm item, ignore prompt update result
         request2_items_p0_result.append(p0_result[0])
 
@@ -463,7 +463,7 @@ def _run_test_cache_eviction_shm(
         p1_cache.touch_receiver_cache_item(mm_hash, mm_item)
 
     for mm_hash, mm_item in zip(request2_hashes, request2_items_p0_result):
-        p1_cache.get_and_update_item(mm_item, mm_hash)
+        p1_cache.get_and_update_item(mm_hash, mm_item, mm_hash)
 
     # Prove that cache state is unchanged
     expected_hashes = ["image_A", "image_B", "image_C"]
@@ -488,7 +488,7 @@ def _run_test_cache_eviction_shm(
         is_cached = sender_is_cached_item_req3[i]
         item_tuple = (request3_items[h], []) if not is_cached else None
         print(f"Request 3: key={h} | cached={is_cached}")
-        p0_result = p0_cache.get_and_update_item(item_tuple, h)
+        p0_result = p0_cache.get_and_update_item(h, item_tuple, h)
         # Only get mm item, ignore prompt update result
         request3_items_p0_result.append(p0_result[0])
 
@@ -506,7 +506,7 @@ def _run_test_cache_eviction_shm(
         p1_cache.touch_receiver_cache_item(mm_hash, mm_item)
 
     for mm_hash, mm_item in zip(request3_hashes, request3_items_p0_result):
-        p1_cache.get_and_update_item(mm_item, mm_hash)
+        p1_cache.get_and_update_item(mm_hash, mm_item, mm_hash)
 
     expected_hashes = ["image_B", "image_C", "image_G", "image_H"]
     assert list(p0_cache._shm_cache.key_index.keys()) == expected_hashes
@@ -525,3 +525,40 @@ def test_cache_eviction_shm_cache():
     receiver_cache = ShmObjectStoreReceiverCache(vllm_config, mp.Lock())
 
     _run_test_cache_eviction_shm(sender_cache, receiver_cache, base_item_size=MiB_bytes)
+
+
+def test_processor_cache_shared_across_loras():
+    """Test that processor cache uses mm_hash to share data across LoRAs."""
+    model_config = ModelConfig(
+        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
+        mm_processor_cache_gb=1,
+    )
+    receiver_cache = MultiModalReceiverCache(model_config)
+
+    base_mm_hash = "image_hash_abc123"
+    lora_a_identifier = f"12345:{base_mm_hash}"
+    lora_b_identifier = f"67890:{base_mm_hash}"
+
+    item_data = MultiModalKwargsItem.dummy("test_image", nbytes=1024)
+
+    feature_lora_a = MultiModalFeatureSpec(
+        data=item_data,
+        modality="image",
+        identifier=lora_a_identifier,
+        mm_position=PlaceholderRange(offset=0, length=100),
+        mm_hash=base_mm_hash,
+    )
+
+    receiver_cache.get_and_update_features([feature_lora_a])
+    assert base_mm_hash in receiver_cache._cache
+
+    feature_lora_b = MultiModalFeatureSpec(
+        data=None,
+        modality="image",
+        identifier=lora_b_identifier,
+        mm_position=PlaceholderRange(offset=0, length=100),
+        mm_hash=base_mm_hash,
+    )
+
+    receiver_cache.get_and_update_features([feature_lora_b])
+    assert feature_lora_b.data == item_data

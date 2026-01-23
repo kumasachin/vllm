@@ -18,11 +18,11 @@ from typing_extensions import Self
 from vllm import envs
 from vllm.distributed.device_communicators.shm_object_storage import MsgpackSerde
 from vllm.logger import init_logger
-from vllm.multimodal.processing import ResolvedPromptUpdate
 from vllm.utils.mem_constants import GiB_bytes, MiB_bytes
 from vllm.utils.system_utils import decorate_logs, get_mp_context, set_process_title
 
 from .inputs import MultiModalKwargsItem
+from .processing.processor import ResolvedPromptUpdate
 
 if TYPE_CHECKING:
     from multiprocessing.synchronize import Event

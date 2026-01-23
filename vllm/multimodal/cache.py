@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from multiprocessing.synchronize import Lock as LockType
-from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar, cast
 
 import torch
 from typing_extensions import override
@@ -27,6 +27,7 @@ from vllm.multimodal.lmdb_cache import (
 from vllm.utils.cache import CacheInfo, LRUCache
 from vllm.utils.jsontree import json_count_leaves, json_map_leaves, json_reduce_leaves
 from vllm.utils.mem_constants import GiB_bytes, MiB_bytes
+from vllm.utils.mem_utils import format_gib
 
 from .inputs import (
     MultiModalBatchedField,
@@ -40,8 +41,7 @@ from .inputs import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
 
-    from .processing import ResolvedPromptUpdate
-    from .registry import MultiModalRegistry
+    from .processing.processor import ResolvedPromptUpdate
 
 logger = init_logger(__name__)
 
@@ -137,9 +137,9 @@ class MultiModalCache:
         if debug:
             leaf_count = json_count_leaves(value)
             logger.debug(
-                "Calculated size of %s to be %.2f GiB (%d leaves)",
+                "Calculated size of %s to be %s GiB (%d leaves)",
                 type(value),
-                size / GiB_bytes,
+                format_gib(size),
                 leaf_count,
             )
 
@@ -307,6 +307,10 @@ class BaseMultiModalProcessorCache(
             For each item, `True` if the item is cached, otherwise `False`.
         """
         return [self.is_cached_item(mm_hash) for mm_hash in mm_hashes]
+
+    def close(self) -> None:
+        """Close the underlying cache, if needed."""
+        pass
 
     @abstractmethod
     def touch_sender_cache_item(self, mm_hash: str) -> None:
@@ -548,6 +552,10 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
         return self._stat(delta=delta)
 
+    @override
+    def close(self) -> None:
+        self._shm_cache.close()
+
     def remove_dangling_items(self) -> None:
         """Remove items that are no longer in the shared memory cache."""
         cached_hashes = self._shm_cache.key_index.keys()
@@ -591,13 +599,18 @@ class BaseMultiModalReceiverCache(
         Update multimodal features with cached encoder outputs.
         Touch all identifier at first before update to avoid
         item in updated list evict during update.
+
+        Uses mm_hash for cache key to share across LoRAs (falls back to
+        identifier for backward compatibility).
         """
         for feature in mm_features:
-            self.touch_receiver_cache_item(feature.identifier, feature.data)
+            cache_key = feature.mm_hash or feature.identifier
+            self.touch_receiver_cache_item(cache_key, feature.data)
 
         for feature in mm_features:
+            cache_key = feature.mm_hash or feature.identifier
             feature.data = self.get_and_update_item(
-                feature.modality, feature.data, feature.identifier
+                feature.modality, feature.data, cache_key
             )
         return mm_features
 
@@ -933,120 +946,3 @@ class LmdbObjectStoreWorkerReceiverCache(BaseMultiModalReceiverCache):
     def clear_cache(self) -> None:
         # Handled by the engine-side cache.
         pass
-
-
-def _cache_type(
-    vllm_config: "VllmConfig", mm_registry: "MultiModalRegistry"
-) -> Literal[None, "processor_only", "lru", "shm", "lmdb"]:
-    model_config = vllm_config.model_config
-    if not mm_registry.supports_multimodal_inputs(model_config):
-        return None
-
-    # Check if the cache is disabled.
-    mm_config = model_config.get_multimodal_config()
-    if mm_config.mm_processor_cache_gb <= 0:
-        return None
-
-    # Check if IPC caching is supported.
-    parallel_config = vllm_config.parallel_config
-    if mm_config.mm_processor_cache_type == "lmdb":
-        # LMDB cache is supported as long as all local
-        # frontends are only communicating with local
-        # backends.
-        is_ipc_supported = (
-            parallel_config.data_parallel_size_local
-            == parallel_config.data_parallel_size
-        ) or parallel_config.data_parallel_external_lb
-    else:
-        is_ipc_supported = parallel_config._api_process_count == 1 and (
-            parallel_config.data_parallel_size == 1
-            or parallel_config.data_parallel_external_lb
-        )
-
-    if not is_ipc_supported:
-        return "processor_only"
-
-    return mm_config.mm_processor_cache_type
-
-
-def processor_cache_from_config(
-    vllm_config: "VllmConfig",
-    mm_registry: "MultiModalRegistry",
-) -> BaseMultiModalProcessorCache | None:
-    """Return a `BaseMultiModalProcessorCache`, if enabled."""
-    cache_type = _cache_type(vllm_config, mm_registry)
-    if cache_type is None:
-        return None
-    elif cache_type == "processor_only":
-        return MultiModalProcessorOnlyCache(vllm_config.model_config)
-    elif cache_type == "lru":
-        return MultiModalProcessorSenderCache(vllm_config.model_config)
-    elif cache_type == "shm":
-        return ShmObjectStoreSenderCache(vllm_config)
-    elif cache_type == "lmdb":
-        return LmdbObjectStoreSenderCache(
-            LmdbMultiModalCache.from_vllm_config(vllm_config)
-        )
-    else:
-        raise ValueError(f"Unknown cache type: {cache_type}")
-
-
-def processor_only_cache_from_config(
-    model_config: "ModelConfig",
-    mm_registry: "MultiModalRegistry",
-):
-    """Return a `MultiModalProcessorOnlyCache`, if enabled."""
-    if not mm_registry.supports_multimodal_inputs(model_config):
-        return None
-
-    mm_config = model_config.get_multimodal_config()
-    if mm_config.mm_processor_cache_gb <= 0:
-        return None
-
-    return MultiModalProcessorOnlyCache(model_config)
-
-
-def engine_receiver_cache_from_config(
-    vllm_config: "VllmConfig",
-    mm_registry: "MultiModalRegistry",
-) -> BaseMultiModalReceiverCache | None:
-    """
-    This is used in the engine process.
-    Return a `BaseMultiModalReceiverCache` only when IPC caching is enabled and
-    mm_processor_cache_type=="lru".
-    """
-    cache_type = _cache_type(vllm_config, mm_registry)
-    if cache_type in (None, "processor_only", "shm"):
-        return None
-    elif cache_type == "lru":
-        return MultiModalReceiverCache(vllm_config.model_config)
-    elif cache_type == "lmdb":
-        return LmdbObjectStoreEngineReceiverCache(
-            LmdbMultiModalCache.from_vllm_config(vllm_config)
-        )
-    else:
-        raise ValueError(f"Unknown cache type: {cache_type}")
-
-
-def worker_receiver_cache_from_config(
-    vllm_config: "VllmConfig",
-    mm_registry: "MultiModalRegistry",
-    shared_worker_lock: LockType,
-) -> BaseMultiModalReceiverCache | None:
-    """
-    This is used in the worker process.
-    Return a `BaseMultiModalReceiverCache` only when IPC caching is enabled and
-    mm_processor_cache_type=="shm".
-    """
-
-    cache_type = _cache_type(vllm_config, mm_registry)
-    if cache_type in (None, "processor_only", "lru"):
-        return None
-    elif cache_type == "shm":
-        return ShmObjectStoreReceiverCache(vllm_config, shared_worker_lock)
-    elif cache_type == "lmdb":
-        return LmdbObjectStoreWorkerReceiverCache(
-            LmdbMultiModalCache.from_vllm_config(vllm_config)
-        )
-    else:
-        raise ValueError(f"Unknown cache type: {cache_type}")
