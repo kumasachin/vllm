@@ -142,8 +142,9 @@ def _compare_caches(
     item_size_gb = int(cache_size_gb / item_capacity)
 
     rng = np.random.RandomState(seed)
+    modality = "test_modality"
     all_items = [
-        _dummy_item("item", {"key": item_size_gb}, rng=rng)
+        _dummy_item(modality, {"key": item_size_gb}, rng=rng)
         for _ in range(int(item_capacity / hit_rate))
     ]
     all_hashes = [
@@ -168,6 +169,7 @@ def _compare_caches(
             cache_0_p0_out = [
                 item
                 for item, _ in cache_0_p0.get_and_update(
+                    modality,
                     [(item, [prompt_update]) for item in selected_items],
                     selected_hashes,
                 )
@@ -182,6 +184,7 @@ def _compare_caches(
             cache_1_p0_out = [
                 item
                 for item, _ in cache_1_p0.get_and_update(
+                    modality,
                     [(item, [prompt_update]) for item in selected_items],
                     selected_hashes,
                 )
@@ -190,12 +193,16 @@ def _compare_caches(
         if cache_0_p1 is None:
             cache_0_p1_out = cache_0_p0_out
         else:
-            cache_0_p1_out = cache_0_p1.get_and_update(cache_0_p0_out, selected_hashes)
+            cache_0_p1_out = cache_0_p1.get_and_update(
+                modality, cache_0_p0_out, selected_hashes
+            )
 
         if cache_1_p1 is None:
             cache_1_p1_out = cache_1_p0_out
         else:
-            cache_1_p1_out = cache_1_p1.get_and_update(cache_1_p0_out, selected_hashes)
+            cache_1_p1_out = cache_1_p1.get_and_update(
+                modality, cache_1_p0_out, selected_hashes
+            )
 
         assert cache_0_p1_out == cache_1_p1_out, f"Failed at {it=}"
 
@@ -276,7 +283,7 @@ def _run_test_cache_eviction_lru(
         item_tuple = (request1_items[h], []) if not is_cached else None
         print(f"Request 1: key={h} | cached={is_cached}")
 
-        p0_cache.get_and_update_item(item_tuple, h)
+        p0_cache.get_and_update_item(h, item_tuple, h)
 
     ###########################
     # Process request 1 for P1 Cache
@@ -286,7 +293,7 @@ def _run_test_cache_eviction_lru(
         p1_cache.touch_receiver_cache_item(mm_hash)
 
     for h in request1_hashes:
-        p1_cache.get_and_update_item(request1_items[h], h)
+        p1_cache.get_and_update_item(h, request1_items[h], h)
 
     expected_hashes = ["image_A", "image_B", "image_C"]
     assert list(p0_cache._cache.order) == expected_hashes
@@ -310,7 +317,7 @@ def _run_test_cache_eviction_lru(
         item_tuple = (request2_items[h], []) if not is_cached else None
         print(f"Request 2: key={h} | cached={is_cached}")
 
-        p0_cache.get_and_update_item(item_tuple, h)
+        p0_cache.get_and_update_item(h, item_tuple, h)
 
     ###########################
     # Process request 2 for P1 Cache
@@ -321,7 +328,7 @@ def _run_test_cache_eviction_lru(
         p1_cache.touch_receiver_cache_item(mm_hash)
 
     for h in request2_hashes:
-        p1_cache.get_and_update_item(request2_items[h], h)
+        p1_cache.get_and_update_item(h, request2_items[h], h)
 
     expected_hashes = ["image_D", "image_E", "image_A", "image_C"]
     assert list(p0_cache._cache.order) == expected_hashes
@@ -401,7 +408,7 @@ def _run_test_cache_eviction_shm(
         item_tuple = (request1_items[h], []) if not is_cached else None
         print(f"Request 1: key={h} | cached={is_cached}")
 
-        p0_result = p0_cache.get_and_update_item(item_tuple, h)
+        p0_result = p0_cache.get_and_update_item(h, item_tuple, h)
         # Only get mm item, ignore prompt update result
         request1_items_p0_result.append(p0_result[0])
 
@@ -413,7 +420,7 @@ def _run_test_cache_eviction_shm(
         p1_cache.touch_receiver_cache_item(mm_hash, mm_item)
 
     for mm_hash, mm_item in zip(request1_hashes, request1_items_p0_result):
-        p1_cache.get_and_update_item(mm_item, mm_hash)
+        p1_cache.get_and_update_item(mm_hash, mm_item, mm_hash)
 
     expected_hashes = ["image_A", "image_B", "image_C"]
     assert list(p0_cache._shm_cache.key_index.keys()) == expected_hashes
@@ -439,7 +446,7 @@ def _run_test_cache_eviction_shm(
         item_tuple = (request2_items[h], []) if not is_cached else None
         print(f"Request 2: key={h} | cached={is_cached}")
 
-        p0_result = p0_cache.get_and_update_item(item_tuple, h)
+        p0_result = p0_cache.get_and_update_item(h, item_tuple, h)
         # Only get mm item, ignore prompt update result
         request2_items_p0_result.append(p0_result[0])
 
@@ -456,7 +463,7 @@ def _run_test_cache_eviction_shm(
         p1_cache.touch_receiver_cache_item(mm_hash, mm_item)
 
     for mm_hash, mm_item in zip(request2_hashes, request2_items_p0_result):
-        p1_cache.get_and_update_item(mm_item, mm_hash)
+        p1_cache.get_and_update_item(mm_hash, mm_item, mm_hash)
 
     # Prove that cache state is unchanged
     expected_hashes = ["image_A", "image_B", "image_C"]
@@ -481,7 +488,7 @@ def _run_test_cache_eviction_shm(
         is_cached = sender_is_cached_item_req3[i]
         item_tuple = (request3_items[h], []) if not is_cached else None
         print(f"Request 3: key={h} | cached={is_cached}")
-        p0_result = p0_cache.get_and_update_item(item_tuple, h)
+        p0_result = p0_cache.get_and_update_item(h, item_tuple, h)
         # Only get mm item, ignore prompt update result
         request3_items_p0_result.append(p0_result[0])
 
@@ -499,7 +506,7 @@ def _run_test_cache_eviction_shm(
         p1_cache.touch_receiver_cache_item(mm_hash, mm_item)
 
     for mm_hash, mm_item in zip(request3_hashes, request3_items_p0_result):
-        p1_cache.get_and_update_item(mm_item, mm_hash)
+        p1_cache.get_and_update_item(mm_hash, mm_item, mm_hash)
 
     expected_hashes = ["image_B", "image_C", "image_G", "image_H"]
     assert list(p0_cache._shm_cache.key_index.keys()) == expected_hashes
