@@ -29,9 +29,14 @@ class Dynamic4bitLinearKernel(MPLinearKernel):
             and c.act_type
             not in [
                 torch.float32,
+                torch.bfloat16,
             ]
         ):
-            return False, "Dynamic4bitLinearKernel on Arm requires Float32 activations"
+            return (
+                False,
+                "Dynamic4bitLinearKernel on Arm requires Float32 or"
+                " BFloat16 activations",
+            )
         if c.full_weight_shape[0] % c.group_size != 0:
             return (
                 False,
