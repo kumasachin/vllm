@@ -312,7 +312,7 @@ def _spec_penalties_kernel(
 
             # Update cumulative draft_counts for next position
             if pos_in_req < num_logits - 1:
-                draft_token = tl.load(token_ids_ptr + logit_idx)
+                draft_token = tl.load(token_ids_ptr + logit_idx + 1)
                 token_match = vocab_offset == draft_token
                 draft_counts = draft_counts + token_match.to(tl.int32)
 
