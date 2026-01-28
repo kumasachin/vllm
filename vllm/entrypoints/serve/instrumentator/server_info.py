@@ -9,6 +9,7 @@ from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 import vllm.envs as envs
+from vllm.collect_env import get_env_info
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 
@@ -46,6 +47,7 @@ async def show_server_info(
         ),
         # fallback=str is needed to handle e.g. torch.dtype
         "vllm_env": _get_vllm_env_vars(),
+        "system_env": get_env_info()._asdict(),
     }
     return JSONResponse(content=server_info)
 
