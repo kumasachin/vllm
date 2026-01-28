@@ -90,6 +90,32 @@ class PenaltiesState:
             self.output_bin_counts,
         )
 
+    def apply_penalties_with_spec(
+        self,
+        logits: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        token_ids: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        num_speculative_tokens: int,
+    ) -> None:
+        if not np.any(self.use_penalty[idx_mapping_np]):
+            # No request uses penalties. Skip the kernel launch.
+            return
+
+        apply_spec_penalties(
+            logits,
+            idx_mapping,
+            token_ids,
+            cu_num_logits,
+            self.repetition_penalty.gpu,
+            self.frequency_penalty.gpu,
+            self.presence_penalty.gpu,
+            self.prompt_bin_mask,
+            self.output_bin_counts,
+            num_speculative_tokens,
+        )
+
 
 @triton.jit
 def _penalties_kernel(
@@ -181,6 +207,148 @@ def apply_penalties(
         output_bin_counts.stride(0),
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
+    )
+
+
+@triton.jit
+def _spec_penalties_kernel(
+    logits_ptr,
+    logits_stride,
+    idx_mapping_ptr,
+    token_ids_ptr,
+    cu_num_logits_ptr,
+    repetition_penalty_ptr,
+    frequency_penalty_ptr,
+    presence_penalty_ptr,
+    prompt_bin_mask_ptr,
+    prompt_bin_mask_stride,
+    output_bin_counts_ptr,
+    output_bin_counts_stride,
+    vocab_size,
+    BLOCK_SIZE: tl.constexpr,
+    MAX_SPEC_LEN: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    vocab_block = tl.program_id(1)
+
+    # Get the logit range for this request
+    start_idx = tl.load(cu_num_logits_ptr + req_idx)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
+    num_logits = end_idx - start_idx
+
+    # Early exit if no logits to process
+    if num_logits <= 0:
+        return
+
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+
+    # Load penalty parameters
+    rep_penalty = tl.load(repetition_penalty_ptr + req_state_idx)
+    freq_penalty = tl.load(frequency_penalty_ptr + req_state_idx)
+    pres_penalty = tl.load(presence_penalty_ptr + req_state_idx)
+
+    use_rep_penalty = rep_penalty != 1.0
+    use_freq_penalty = freq_penalty != 0.0
+    use_pres_penalty = pres_penalty != 0.0
+    use_penalty = use_rep_penalty or use_freq_penalty or use_pres_penalty
+    if not use_penalty:
+        return
+
+    # Compute vocab offset for this block
+    vocab_offset = vocab_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = vocab_offset < vocab_size
+
+    # Load base output_bin_counts (from tokens 0-t before this speculation round)
+    base_output_counts = tl.load(
+        output_bin_counts_ptr + req_state_idx * output_bin_counts_stride + vocab_offset,
+        mask=mask,
+        other=0,
+    )
+
+    # Load prompt_bin_mask for repetition penalty
+    prompt_bin_mask = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
+    if use_rep_penalty:
+        packed_block = vocab_block * BLOCK_SIZE // 32 + tl.arange(0, BLOCK_SIZE // 32)
+        packed_mask = tl.load(
+            prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + packed_block,
+            mask=packed_block < tl.cdiv(vocab_size, 32),
+            other=0,
+        )
+        prompt_bin_mask_2d = (packed_mask[:, None] >> (tl.arange(0, 32)[None, :])) & 1
+        prompt_bin_mask = prompt_bin_mask_2d.to(tl.int1).reshape(BLOCK_SIZE)
+
+    # Initialize cumulative draft token counts for this vocab block
+    draft_counts = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+
+    for pos_in_req in tl.static_range(MAX_SPEC_LEN):
+        if pos_in_req < num_logits:
+            logit_idx = start_idx + pos_in_req
+            logits = tl.load(
+                logits_ptr + logit_idx * logits_stride + vocab_offset, mask=mask
+            )
+            logits = logits.to(tl.float32)
+
+            # Total counts = base output counts + cumulative draft counts
+            total_counts = base_output_counts + draft_counts
+            output_bin_mask = total_counts > 0
+
+            # Apply repetition penalty
+            if use_rep_penalty:
+                scale = tl.where(prompt_bin_mask | output_bin_mask, rep_penalty, 1.0)
+                logits = logits * tl.where(logits > 0, 1.0 / scale, scale)
+
+            # Apply frequency penalty
+            if use_freq_penalty:
+                logits = logits - freq_penalty * total_counts.to(tl.float32)
+
+            # Apply presence penalty
+            if use_pres_penalty:
+                logits = logits - pres_penalty * output_bin_mask.to(tl.float32)
+
+            # Store back logits
+            tl.store(
+                logits_ptr + logit_idx * logits_stride + vocab_offset, logits, mask=mask
+            )
+
+            # Update cumulative draft_counts for next position
+            if pos_in_req < num_logits - 1:
+                draft_token = tl.load(token_ids_ptr + logit_idx)
+                token_match = vocab_offset == draft_token
+                draft_counts = draft_counts + token_match.to(tl.int32)
+
+
+def apply_spec_penalties(
+    logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    token_ids: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_counts: torch.Tensor,
+    num_speculative_tokens: int,
+) -> None:
+    vocab_size = logits.shape[1]
+    num_reqs = idx_mapping.shape[0]
+    BLOCK_SIZE = 8192
+    num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
+    _spec_penalties_kernel[(num_reqs, num_blocks)](
+        logits,
+        logits.stride(0),
+        idx_mapping,
+        token_ids,
+        cu_num_logits,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
+        prompt_bin_mask,
+        prompt_bin_mask.stride(0),
+        output_bin_counts,
+        output_bin_counts.stride(0),
+        vocab_size,
+        BLOCK_SIZE=BLOCK_SIZE,
+        MAX_SPEC_LEN=num_speculative_tokens,
     )
 
 
