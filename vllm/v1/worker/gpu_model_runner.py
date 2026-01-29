@@ -475,6 +475,7 @@ class GPUModelRunner(
             self.rejection_sampler = RejectionSampler(self.sampler)
 
         self.num_spec_tokens = 0
+        self.valid_sampled_token_count_gpu: torch.Tensor | None = None
         if self.speculative_config:
             self.num_spec_tokens = self.speculative_config.num_speculative_tokens
             draft_config = self.speculative_config.draft_model_config
@@ -482,6 +483,9 @@ class GPUModelRunner(
                 self.effective_drafter_max_model_len = draft_config.max_model_len
             else:
                 self.effective_drafter_max_model_len = self.max_model_len
+        self.use_async_spec_decode = (
+            self.use_async_scheduling and self.num_spec_tokens > 0
+        )
 
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}
@@ -562,6 +566,9 @@ class GPUModelRunner(
             self.max_num_reqs + 1, dtype=torch.int32
         )
         self.seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
+        self.num_computed_tokens = self._make_buffer(
+            self.max_num_reqs, dtype=torch.int32
+        )
         self.encoder_seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
         if self.dcp_world_size > 1:
             self.dcp_local_seq_lens = self._make_buffer(
@@ -581,7 +588,7 @@ class GPUModelRunner(
             self.max_num_reqs, dtype=torch.int32
         )
         self.num_accepted_tokens = self._make_buffer(
-            self.max_num_reqs, dtype=torch.int64
+            self.max_num_reqs, dtype=torch.int32
         )
 
         # Only relevant for multimodal models
@@ -608,6 +615,9 @@ class GPUModelRunner(
             # See page 5 of https://arxiv.org/abs/2409.12191
             self.mrope_positions = self._make_buffer(
                 (3, self.max_num_tokens + 1), dtype=torch.int64
+            )
+            self.mrope_position_delta = self._make_buffer(
+                self.max_num_reqs, dtype=torch.int64
             )
 
         # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
@@ -693,7 +703,7 @@ class GPUModelRunner(
                 self.valid_sampled_token_count_copy_stream = torch.cuda.Stream()
                 self.valid_sampled_token_count_cpu = torch.empty(
                     self.max_num_reqs,
-                    dtype=torch.int64,
+                    dtype=torch.int32,
                     device="cpu",
                     pin_memory=self.pin_memory,
                 )
@@ -972,7 +982,9 @@ class GPUModelRunner(
 
         # Wait until valid_sampled_tokens_count is copied to cpu,
         # then use it to update actual num_computed_tokens of each request.
-        valid_sampled_token_count = self._get_valid_sampled_token_count()
+        valid_sampled_token_count = []
+        if not self.use_async_spec_decode:
+            valid_sampled_token_count = self._get_valid_sampled_token_count()
 
         for i, req_id in enumerate(req_data.req_ids):
             req_state = self.requests[req_id]
@@ -999,12 +1011,21 @@ class GPUModelRunner(
                 if req_index is None:
                     req_state.prev_num_draft_len = 0
                 else:
-                    assert self.input_batch.prev_req_id_to_index is not None
-                    prev_req_index = self.input_batch.prev_req_id_to_index[req_id]
-                    num_accepted = valid_sampled_token_count[prev_req_index] - 1
-                    num_rejected = req_state.prev_num_draft_len - num_accepted
-                    num_computed_tokens -= num_rejected
-                    req_state.output_token_ids.extend([-1] * num_accepted)
+                    # For async spec decode, we don't add placeholders here.
+                    # The actual accepted tokens will be added in
+                    # update_async_output_token_ids when we know the real count.
+                    # For non-async, we wait for the acceptance count and add
+                    # the correct number of placeholders.
+                    if self.use_async_spec_decode:
+                        num_accepted = req_state.prev_num_draft_len
+                        num_rejected = 0
+                    else:
+                        assert self.input_batch.prev_req_id_to_index is not None
+                        prev_req_index = self.input_batch.prev_req_id_to_index[req_id]
+                        num_accepted = valid_sampled_token_count[prev_req_index] - 1
+                        num_rejected = req_state.prev_num_draft_len - num_accepted
+                        num_computed_tokens -= num_rejected
+                        req_state.output_token_ids.extend([-1] * num_accepted)
 
             # Update the cached states.
             req_state.num_computed_tokens = num_computed_tokens
@@ -1114,6 +1135,9 @@ class GPUModelRunner(
         if not self.speculative_config or not self.model_config.is_hybrid:
             return
 
+        # TODO: Remove .cpu() sync to enable fully async for hybrid model;
+        # Use num_computed_tokens.gpu instead of req.num_computed_tokens to
+        # support aligned mamba cache mode.
         # Find the number of accepted tokens for each sequence.
         num_accepted_tokens = (
             (
@@ -1450,12 +1474,7 @@ class GPUModelRunner(
         cu_num_tokens, arange = self._get_cumsum_and_arange(num_scheduled_tokens)
 
         # Get positions.
-        positions_np = self.positions.np[:total_num_scheduled_tokens]
-        np.add(
-            self.input_batch.num_computed_tokens_cpu[req_indices],
-            arange,
-            out=positions_np,
-        )
+        positions_np = self.input_batch.num_computed_tokens_cpu[req_indices] + arange
 
         # Calculate M-RoPE positions.
         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -1532,9 +1551,6 @@ class GPUModelRunner(
 
                 output_idx += num_sched
 
-        self.input_batch.block_table.compute_slot_mapping(req_indices, positions_np)
-        self.input_batch.block_table.commit_slot_mapping(total_num_scheduled_tokens)
-
         # Prepare the attention metadata.
         self.query_start_loc.np[0] = 0
         self.query_start_loc.np[1 : num_reqs + 1] = cu_num_tokens
@@ -1544,13 +1560,14 @@ class GPUModelRunner(
         self.query_start_loc.copy_to_gpu()
         query_start_loc = self.query_start_loc.gpu[: num_reqs + 1]
 
+        # Compute optimistic seq_lens (assumes all draft tokens from previous
+        # iteration accepted). Store in seq_lens.np for use by
+        # _build_attention_metadata (max_seq_len) and discard_request_mask.
+        # seq_lens.gpu will be computed later using the same optimistic values.
         self.seq_lens.np[:num_reqs] = (
             self.input_batch.num_computed_tokens_cpu[:num_reqs] + num_scheduled_tokens
         )
-        # Fill unused with 0 for full cuda graph mode.
         self.seq_lens.np[num_reqs:].fill(0)
-        self.seq_lens.copy_to_gpu()
-
         num_tokens = [self.requests[r].num_tokens for r in self.input_batch.req_ids]
         num_tokens_np = np.array(num_tokens, dtype=np.int32)
 
@@ -1561,6 +1578,93 @@ class GPUModelRunner(
         )
         self.discard_request_mask.copy_to_gpu(num_reqs)
 
+        # For async spec decode: read old GPU values BEFORE copying CPU values,
+        # since the CPU values are "optimistic" (assume all draft tokens accepted).
+        # We need the actual old GPU values to compute the correct new values.
+        prev_req_id_to_index = self.input_batch.prev_req_id_to_index
+        async_update_data = None
+        if (
+            self.use_async_spec_decode
+            and self.valid_sampled_token_count_gpu is not None
+            and prev_req_id_to_index
+        ):
+            # Build index mapping for continuing requests
+            current_indices = []
+            prev_indices = []
+            for i, req_id in enumerate(self.input_batch.req_ids):
+                prev_index = prev_req_id_to_index.get(req_id)
+                if prev_index is not None:
+                    current_indices.append(i)
+                    prev_indices.append(prev_index)
+
+            if current_indices:
+                prev_indices_gpu = torch.tensor(
+                    prev_indices, dtype=torch.int64, device=self.device
+                )
+                current_indices_gpu = torch.tensor(
+                    current_indices, dtype=torch.int64, device=self.device
+                )
+
+                # Read old GPU values before they're overwritten by CPU->GPU copy
+                old_num_computed = self.num_computed_tokens.gpu[prev_indices_gpu]
+                valid_counts = self.valid_sampled_token_count_gpu[prev_indices_gpu]
+                new_num_computed = old_num_computed + valid_counts.int()
+
+                # Save for after CPU->GPU copy
+                async_update_data = (
+                    current_indices_gpu,
+                    new_num_computed,
+                    valid_counts,
+                )
+
+        self.num_computed_tokens.np[:num_reqs] = (
+            self.input_batch.num_computed_tokens_cpu[:num_reqs]
+        )
+        self.num_computed_tokens.copy_to_gpu(num_reqs)
+
+        # Compute positions and seq_lens from num_computed_tokens BEFORE async
+        # correction. This ensures positions, seq_lens, and input_ids are all
+        # consistent (all use optimistic values for async spec decode).
+        req_indices_gpu = torch.from_numpy(req_indices).to(
+            self.device, non_blocking=True
+        )
+        arange_gpu = (
+            torch.from_numpy(arange).to(self.device, non_blocking=True).to(torch.int64)
+        )
+        num_scheduled_tokens_gpu = torch.from_numpy(num_scheduled_tokens).to(
+            self.device, non_blocking=True
+        )
+        self.positions.gpu[:total_num_scheduled_tokens] = (
+            self.num_computed_tokens.gpu[req_indices_gpu].to(torch.int64) + arange_gpu
+        )
+        self.seq_lens.gpu[:num_reqs] = (
+            self.num_computed_tokens.gpu[:num_reqs] + num_scheduled_tokens_gpu
+        )
+        self.seq_lens.gpu[num_reqs:].fill_(0)
+
+        self.num_accepted_tokens.np[:num_reqs] = (
+            self.input_batch.num_accepted_tokens_cpu[:num_reqs]
+        )
+        self.num_accepted_tokens.np[num_reqs:].fill(1)
+        self.num_accepted_tokens.copy_to_gpu()
+
+        # Apply async spec decode updates after CPU->GPU copy.
+        if async_update_data is not None:
+            current_indices_gpu, new_num_computed, valid_counts = async_update_data
+            self.num_computed_tokens.gpu[current_indices_gpu] = new_num_computed
+            self.num_accepted_tokens.gpu[current_indices_gpu] = valid_counts
+
+        # Copy mrope_position_delta for M-RoPE models.
+        if self.uses_mrope:
+            for i, req_id in enumerate(self.input_batch.req_ids):
+                req = self.requests[req_id]
+                if req.mrope_position_delta is not None:
+                    self.mrope_position_delta.np[i] = req.mrope_position_delta
+            self.mrope_position_delta.copy_to_gpu(num_reqs)
+        self.input_batch.block_table.compute_slot_mapping(
+            req_indices_gpu, self.positions.gpu[:total_num_scheduled_tokens]
+        )
+
         # Copy the tensors to the GPU.
         self._prepare_input_ids(
             scheduler_output,
@@ -1570,19 +1674,21 @@ class GPUModelRunner(
 
         if self.uses_mrope:
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
-            self.mrope_positions.gpu[:, :total_num_scheduled_tokens].copy_(
-                self.mrope_positions.cpu[:, :total_num_scheduled_tokens],
-                non_blocking=True,
+            mrope_pos = (
+                self.mrope_position_delta.gpu[req_indices_gpu]
+                + self.num_computed_tokens.gpu[req_indices_gpu].to(torch.int64)
+                + arange_gpu
             )
+            for dim in range(3):
+                self.mrope_positions.gpu[dim, :total_num_scheduled_tokens] = mrope_pos
         elif self.uses_xdrope_dim > 0:
             # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
-            self.xdrope_positions.gpu[:, :total_num_scheduled_tokens].copy_(
-                self.xdrope_positions.cpu[:, :total_num_scheduled_tokens],
-                non_blocking=True,
+            xdrope_pos = (
+                self.num_computed_tokens.gpu[req_indices_gpu].to(torch.int64)
+                + arange_gpu
             )
-        else:
-            # Common case (1D positions)
-            self.positions.copy_to_gpu(total_num_scheduled_tokens)
+            for dim in range(self.uses_xdrope_dim):
+                self.xdrope_positions.gpu[dim, :total_num_scheduled_tokens] = xdrope_pos
 
         use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
         if not use_spec_decode:
@@ -1676,13 +1782,6 @@ class GPUModelRunner(
         else:
             max_seq_len = self.seq_lens.np[:num_reqs].max().item()
 
-        if use_spec_decode:
-            self.num_accepted_tokens.np[:num_reqs] = (
-                self.input_batch.num_accepted_tokens_cpu[:num_reqs]
-            )
-            self.num_accepted_tokens.np[num_reqs:].fill(1)
-            self.num_accepted_tokens.copy_to_gpu()
-
         kv_cache_groups = self.kv_cache_config.kv_cache_groups
 
         def _get_block_table(kv_cache_gid: int):
@@ -1709,14 +1808,21 @@ class GPUModelRunner(
 
         if self.model_config.enable_return_routed_experts:
             self.slot_mapping = slot_mapping_gid_0[:num_tokens].cpu().numpy()
+
+        if self.use_async_spec_decode:
+            seq_lens_cpu = None
+            num_computed_tokens_cpu = None
+        else:
+            seq_lens_cpu = self.seq_lens.cpu[:num_reqs_padded]
+            num_computed_tokens_cpu = self.input_batch.num_computed_tokens_cpu_tensor[
+                :num_reqs_padded
+            ]
         cm_base = CommonAttentionMetadata(
             query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
             seq_lens=self.seq_lens.gpu[:num_reqs_padded],
-            _seq_lens_cpu=self.seq_lens.cpu[:num_reqs_padded],
-            _num_computed_tokens_cpu=self.input_batch.num_computed_tokens_cpu_tensor[
-                :num_reqs_padded
-            ],
+            _seq_lens_cpu=seq_lens_cpu,
+            _num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_reqs=num_reqs_padded,
             num_actual_tokens=num_tokens_padded,
             max_query_len=max_query_len,
@@ -3635,6 +3741,7 @@ class GPUModelRunner(
 
         self._draft_token_ids = None
         self._draft_token_req_ids = None
+        self.valid_sampled_token_count_gpu = None
         self.input_batch.prev_sampled_token_ids = None
 
         def propose_draft_token_ids(sampled_token_ids):
@@ -3873,6 +3980,8 @@ class GPUModelRunner(
             counts_cpu[: counts.shape[0]].copy_(counts, non_blocking=True)
             self.valid_sampled_token_count_event.record()
 
+        if self.use_async_spec_decode:
+            self.valid_sampled_token_count_gpu = valid_sampled_tokens_count
         self.input_batch.prev_sampled_token_ids = next_token_ids.unsqueeze(1)
 
     def _get_valid_sampled_token_count(self) -> list[int]:
