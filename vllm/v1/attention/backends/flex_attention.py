@@ -762,6 +762,8 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
 
 class FlexAttentionImpl(AttentionImpl):
+    forward_includes_kv_cache: bool = False
+
     sliding_window: int | None
     alibi_slopes: torch.Tensor | None
     logits_soft_cap: float | None
@@ -908,16 +910,9 @@ class FlexAttentionImpl(AttentionImpl):
             assert self.attn_type == AttentionType.DECODER
             key_cache, value_cache = kv_cache.unbind(0)
 
-            torch.ops._C_cache_ops.reshape_and_cache_flash(
-                key,
-                value,
-                key_cache,
-                value_cache,
-                attn_metadata.slot_mapping,
-                self.kv_cache_dtype,
-                layer._k_scale,
-                layer._v_scale,
-            )
+            # NOTE: KV cache update is handled separately by do_kv_cache_update().
+            # The caller must invoke do_kv_cache_update() before calling forward()
+            # since forward_includes_kv_cache = False for this backend.
 
             # View out the block_size dim
             key_cache = key_cache.view(-1, self.num_kv_heads, self.head_size)
