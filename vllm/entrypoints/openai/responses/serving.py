@@ -103,7 +103,6 @@ from vllm.entrypoints.openai.responses.protocol import (
     ResponseCreatedEvent,
     ResponseInProgressEvent,
     ResponseInputOutputMessage,
-    ResponseRawMessageAndToken,
     ResponseReasoningPartAddedEvent,
     ResponseReasoningPartDoneEvent,
     ResponsesRequest,
@@ -123,7 +122,7 @@ from vllm.inputs.data import TokensPrompt
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.logprobs import SampleLogprobs
-from vllm.outputs import CompletionOutput
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers import RendererLike
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike
@@ -685,11 +684,12 @@ class OpenAIServingResponses(OpenAIServing):
         if created_time is None:
             created_time = int(time.time())
 
+        final_res: RequestOutput | None = None
         async with AsyncExitStack() as exit_stack:
             try:
                 await self._initialize_tool_sessions(request, context, exit_stack)
-                async for _ in result_generator:
-                    pass
+                async for res in result_generator:
+                    final_res = res
             except asyncio.CancelledError:
                 return self.create_error_response("Client disconnected")
             except ValueError as e:
@@ -789,16 +789,8 @@ class OpenAIServingResponses(OpenAIServing):
         )
 
         prompt_token_ids: list[int] | None = None
-        if request.return_token_ids:
-            if isinstance(context, SimpleContext):
-                final_res = context.final_output
-                if final_res is not None and final_res.prompt_token_ids is not None:
-                    prompt_token_ids = final_res.prompt_token_ids
-            elif isinstance(context, (HarmonyContext, ParsableContext)):
-                if request.enable_response_messages and input_messages:
-                    first_msg = input_messages[0]
-                    if isinstance(first_msg, ResponseRawMessageAndToken):
-                        prompt_token_ids = first_msg.tokens
+        if request.return_token_ids and final_res is not None:
+            prompt_token_ids = final_res.prompt_token_ids
 
         response = ResponsesResponse.from_request(
             request,
