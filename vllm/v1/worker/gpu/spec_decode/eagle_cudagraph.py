@@ -40,17 +40,19 @@ class EagleCudaGraphManager:
             cudagraph_mode = CUDAGraphMode.NONE
         else:
             cudagraph_mode = self.compilation_config.cudagraph_mode
-            if cudagraph_mode == CUDAGraphMode.FULL:
+            if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL:
                 # NOTE(woosuk): For Eagle, we only use CUDA graphs for decode.
                 cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-
         self.cudagraph_mode = cudagraph_mode
 
-        self.cudagraph_sizes = get_cudagraph_sizes(
+        # only need to capture uniform decode cudagraph sizes (the 2nd return value)
+        _, self.cudagraph_sizes = get_cudagraph_sizes(
             self.compilation_config.cudagraph_capture_sizes,
             self.max_num_reqs,
             self.max_num_tokens,
             self.cudagraph_mode,
+            uniform_decode_query_len=1,
+            uniform_decode_cudagraph=True,
         )
 
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -62,11 +64,13 @@ class EagleCudaGraphManager:
     def capture_graph(
         self,
         num_tokens: int,
+        capture_cudagraph_mode: CUDAGraphMode,
         generate_fn: Callable,
         input_buffers: InputBuffers,
         block_tables: BlockTables,
         attn_metadata_builders: list[AttentionMetadataBuilder],
         kv_cache_config: KVCacheConfig,
+        uniform_decode: bool = True,
     ) -> None:
         num_reqs = min(num_tokens, self.max_num_reqs)
         attn_metadata, slot_mappings = prepare_inputs_to_capture(
@@ -77,6 +81,7 @@ class EagleCudaGraphManager:
             attn_metadata_builders,
             self.max_model_len,
             kv_cache_config,
+            uniform_decode_query_len=1,
         )
         num_tokens_across_dp = make_num_tokens_across_dp(self.dp_size, num_tokens)
 
@@ -103,11 +108,14 @@ class EagleCudaGraphManager:
             self.cudagraph_sizes,
             self.device,
             self.capture_graph,
+            capture_cudagraph_mode=CUDAGraphMode.FULL,
+            desc="Capturing eagle CUDA graphs",
             generate_fn=generate_fn,
             input_buffers=input_buffers,
             block_tables=block_tables,
             attn_metadata_builders=attn_metadata_builders,
             kv_cache_config=kv_cache_config,
+            uniform_decode=True,
         )
 
     def run(self, num_tokens: int) -> None:
