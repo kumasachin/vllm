@@ -576,6 +576,7 @@ class OpenAIServingResponses(OpenAIServing):
                 model_name,
                 tokenizer,
                 request_metadata,
+                engine_prompt,
             )
 
         try:
@@ -587,6 +588,7 @@ class OpenAIServingResponses(OpenAIServing):
                 model_name,
                 tokenizer,
                 request_metadata,
+                engine_prompt,
             )
         except GenerationError as e:
             return self._convert_generation_error_to_response(e)
@@ -679,6 +681,7 @@ class OpenAIServingResponses(OpenAIServing):
         model_name: str,
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
+        engine_prompt: TokensPrompt,
         created_time: int | None = None,
     ) -> ErrorResponse | ResponsesResponse:
         if created_time is None:
@@ -789,8 +792,8 @@ class OpenAIServingResponses(OpenAIServing):
         )
 
         prompt_token_ids: list[int] | None = None
-        if request.return_token_ids and final_res is not None:
-            prompt_token_ids = final_res.prompt_token_ids
+        if request.return_token_ids:
+            prompt_token_ids = engine_prompt["prompt_token_ids"]
 
         response = ResponsesResponse.from_request(
             request,
@@ -2504,6 +2507,7 @@ class OpenAIServingResponses(OpenAIServing):
         model_name: str,
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
+        engine_prompt: TokensPrompt,
         created_time: int | None = None,
     ) -> AsyncGenerator[StreamingResponsesResponse, None]:
         # TODO:
@@ -2541,7 +2545,11 @@ class OpenAIServingResponses(OpenAIServing):
                 output=[],
                 status="in_progress",
                 usage=None,
-                prompt_token_ids=None,
+                prompt_token_ids=(
+                    engine_prompt["prompt_token_ids"]
+                    if request.return_token_ids
+                    else None
+                ),
             ).model_dump()
             yield _increment_sequence_number_and_return(
                 ResponseCreatedEvent(
@@ -2592,6 +2600,7 @@ class OpenAIServingResponses(OpenAIServing):
                 model_name,
                 tokenizer,
                 request_metadata,
+                engine_prompt,
                 created_time=created_time,
             )
             yield _increment_sequence_number_and_return(
