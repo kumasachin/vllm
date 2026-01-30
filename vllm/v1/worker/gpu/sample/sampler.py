@@ -25,6 +25,7 @@ class Sampler:
         vocab_size: int,
         device: torch.device,
         logprobs_mode: LogprobsMode = "raw_logprobs",
+        num_speculative_tokens: int = 1,
     ):
         if logprobs_mode not in ["processed_logprobs", "raw_logprobs"]:
             raise NotImplementedError(f"Unsupported logprobs_mode: {logprobs_mode}")
@@ -34,6 +35,7 @@ class Sampler:
         self.sampling_states = SamplingStates(max_num_reqs, vocab_size)
         self.penalties_state = PenaltiesState(max_num_reqs, vocab_size, device)
         self.logit_bias_state = LogitBiasState(max_num_reqs, device)
+        self.num_speculative_tokens = num_speculative_tokens
 
     def add_request(
         self,
@@ -60,15 +62,26 @@ class Sampler:
     def __call__(
         self,
         logits: torch.Tensor,
-        idx_mapping: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
-        pos: torch.Tensor,
+        positions: torch.Tensor,
+        idx_mapping: torch.Tensor | None = None,
+        input_ids: torch.Tensor | None = None,
+        cu_num_logits: torch.Tensor | None = None,
+        num_draft_tokens: int = 0,
     ) -> SamplerOutput:
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.compute_nans else None
         sampled, processed_logits = self.sample(
-            logits, idx_mapping, idx_mapping_np, pos
+            logits,
+            expanded_idx_mapping,
+            idx_mapping_np,
+            positions,
+            idx_mapping,
+            input_ids,
+            cu_num_logits,
+            num_draft_tokens > 0,
         )
 
         max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
@@ -96,42 +109,64 @@ class Sampler:
     def sample(
         self,
         logits: torch.Tensor,
-        idx_mapping: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
-        pos: torch.Tensor,
+        positions: torch.Tensor,
+        idx_mapping: torch.Tensor | None = None,
+        input_ids: torch.Tensor | None = None,
+        cu_num_logits: torch.Tensor | None = None,
+        have_spec_tokens: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        sampling_states = self.sampling_states
         # Copy logits to a new FP32 tensor.
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
 
         # Apply logit bias (e.g., allowed_token_ids, min_tokens) in place.
-        self.logit_bias_state.apply_logit_bias(logits, idx_mapping, idx_mapping_np, pos)
+        self.logit_bias_state.apply_logit_bias(
+            logits, expanded_idx_mapping, idx_mapping_np, positions
+        )
 
         # Apply penalties in place.
-        self.penalties_state.apply_penalties(logits, idx_mapping, idx_mapping_np)
+        if have_spec_tokens:
+            assert idx_mapping is not None
+            assert input_ids is not None
+            assert cu_num_logits is not None
+            self.penalties_state.apply_penalties_with_spec(
+                logits,
+                idx_mapping,
+                idx_mapping_np,
+                input_ids,
+                cu_num_logits,
+                self.num_speculative_tokens,
+            )
+        else:
+            self.penalties_state.apply_penalties(
+                logits, expanded_idx_mapping, idx_mapping_np
+            )
 
         # Apply temperature in place.
-        apply_temperature(logits, idx_mapping, self.sampling_states.temperature.gpu)
+        apply_temperature(logits, expanded_idx_mapping, sampling_states.temperature.gpu)
 
         # Apply min_p in place if any request has a non-zero min_p.
-        do_min_p = self.sampling_states.do_min_p(idx_mapping_np)
+        do_min_p = sampling_states.do_min_p(idx_mapping_np)
         if do_min_p:
-            apply_min_p(logits, idx_mapping, self.sampling_states.min_p.gpu)
+            apply_min_p(logits, expanded_idx_mapping, sampling_states.min_p.gpu)
 
         # Apply top_k and/or top_p. This might return a new tensor.
-        do_top_k = self.sampling_states.do_top_k(idx_mapping_np)
-        top_k = self.sampling_states.top_k.gpu[idx_mapping] if do_top_k else None
-        do_top_p = self.sampling_states.do_top_p(idx_mapping_np)
-        top_p = self.sampling_states.top_p.gpu[idx_mapping] if do_top_p else None
+        do_top_k = sampling_states.do_top_k(idx_mapping_np)
+        top_k = sampling_states.top_k.gpu[expanded_idx_mapping] if do_top_k else None
+        do_top_p = sampling_states.do_top_p(idx_mapping_np)
+        top_p = sampling_states.top_p.gpu[expanded_idx_mapping] if do_top_p else None
         if do_top_k or do_top_p:
             logits = apply_top_k_top_p(logits, top_k, top_p)
 
         # Sample the next token.
         sampled = gumbel_sample(
             logits,
-            idx_mapping,
-            self.sampling_states.temperature.gpu,
-            self.sampling_states.seeds.gpu,
-            pos,
+            expanded_idx_mapping,
+            sampling_states.temperature.gpu,
+            sampling_states.seeds.gpu,
+            positions,
             apply_temperature=False,
         )
         return sampled, logits
