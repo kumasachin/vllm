@@ -63,6 +63,20 @@ async def test_enable_response_messages(client: OpenAI, model_name: str):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
+async def test_return_token_ids(client: OpenAI, model_name: str):
+    response = await client.responses.create(
+        model=model_name,
+        input="Hello?",
+        extra_body={"return_token_ids": True},
+    )
+    assert response.prompt_token_ids is not None
+    assert type(response.prompt_token_ids) is list
+    assert len(response.prompt_token_ids) > 0
+    assert type(response.prompt_token_ids[0]) is int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_reasoning_item(client: OpenAI, model_name: str):
     response = await client.responses.create(
         model=model_name,
