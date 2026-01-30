@@ -795,7 +795,7 @@ class OpenAIServingResponses(OpenAIServing):
                 if final_res is not None and final_res.prompt_token_ids is not None:
                     prompt_token_ids = final_res.prompt_token_ids
             elif isinstance(context, (HarmonyContext, ParsableContext)):
-                if request.enable_response_messages and len(input_messages or []) > 0:
+                if request.enable_response_messages and input_messages:
                     first_msg = input_messages[0]
                     if isinstance(first_msg, ResponseRawMessageAndToken):
                         prompt_token_ids = first_msg.tokens
