@@ -9,6 +9,25 @@
 
 namespace vllm {
 
+template <bool support_256>
+struct TypeTraits;
+
+template <>
+struct TypeTraits<true> {
+  static constexpr int ARCH_MAX_VEC_SIZE = 32;
+#if __CUDACC_VER_MAJOR__ >= 13
+  using vec_t = longlong4_32a;
+#else
+  using vec_t = longlong4;
+#endif
+};
+
+template <>
+struct TypeTraits<false> {
+  static constexpr int ARCH_MAX_VEC_SIZE = 16;
+  using vec_t = int4;
+};
+
 template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&),
           bool act_first>
 __device__ __forceinline__ scalar_t compute(const scalar_t& x,
@@ -17,38 +36,48 @@ __device__ __forceinline__ scalar_t compute(const scalar_t& x,
 }
 
 // Check if all pointers are 16-byte aligned for int4 vectorized access
-__device__ __forceinline__ bool is_16byte_aligned(const void* ptr) {
+__host__ __device__ __forceinline__ bool is_16byte_aligned(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 15) == 0;
+}
+
+// Check if all pointers are 16-byte aligned for longlong4_32a vectorized access
+__host__ __device__ __forceinline__ bool is_32byte_aligned(const void* ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & 31) == 0;
 }
 
 // Activation and gating kernel template.
 template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&),
-          bool act_first>
+          bool act_first, bool use_vec, bool use_256b = false>
 __global__ void act_and_mul_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., 2, d]
     const int d) {
-  constexpr int VEC_SIZE = 16 / sizeof(scalar_t);
+  constexpr int ARCH_MAX_VEC_SIZE = TypeTraits<use_256b>::ARCH_MAX_VEC_SIZE;
+  using vec_t = typename  TypeTraits<use_256b>::vec_t;
+
+  constexpr int VEC_SIZE = ARCH_MAX_VEC_SIZE / sizeof(scalar_t);
   const int64_t token_idx = blockIdx.x;
   const scalar_t* x_ptr = input + token_idx * 2 * d;
   const scalar_t* y_ptr = x_ptr + d;
   scalar_t* out_ptr = out + token_idx * d;
 
-  // Check alignment for 128-bit vectorized access.
-  // All three pointers must be 16-byte aligned for safe int4 operations.
-  const bool aligned = is_16byte_aligned(x_ptr) && is_16byte_aligned(y_ptr) &&
-                       is_16byte_aligned(out_ptr);
-
-  if (aligned && d >= VEC_SIZE) {
-    // Fast path: 128-bit vectorized loop
-    const int4* x_vec = reinterpret_cast<const int4*>(x_ptr);
-    const int4* y_vec = reinterpret_cast<const int4*>(y_ptr);
-    int4* out_vec = reinterpret_cast<int4*>(out_ptr);
+  if constexpr (use_vec) {
+    // Fast path: 128-bit/256-bit vectorized loop
+    const vec_t* x_vec = reinterpret_cast<const vec_t*>(x_ptr);
+    const vec_t* y_vec = reinterpret_cast<const vec_t*>(y_ptr);
+    vec_t* out_vec = reinterpret_cast<vec_t*>(out_ptr);
     const int num_vecs = d / VEC_SIZE;
     const int vec_end = num_vecs * VEC_SIZE;
 
     for (int i = threadIdx.x; i < num_vecs; i += blockDim.x) {
-      int4 x = VLLM_LDG(&x_vec[i]), y = VLLM_LDG(&y_vec[i]), r;
+      vec_t x, y, r;
+      if constexpr (use_256b) {
+        x = x_vec[i];
+        y = y_vec[i];
+      } else {
+        x = VLLM_LDG(&x_vec[i]);
+        y = VLLM_LDG(&y_vec[i]);
+      }
       auto* xp = reinterpret_cast<scalar_t*>(&x);
       auto* yp = reinterpret_cast<scalar_t*>(&y);
       auto* rp = reinterpret_cast<scalar_t*>(&r);
@@ -57,11 +86,6 @@ __global__ void act_and_mul_kernel(
         rp[j] = compute<scalar_t, ACT_FN, act_first>(xp[j], yp[j]);
       }
       out_vec[i] = r;
-    }
-    // Scalar cleanup for remaining elements
-    for (int i = vec_end + threadIdx.x; i < d; i += blockDim.x) {
-      out_ptr[i] = compute<scalar_t, ACT_FN, act_first>(VLLM_LDG(&x_ptr[i]),
-                                                        VLLM_LDG(&y_ptr[i]));
     }
   } else {
     // Scalar fallback for unaligned data or small d
@@ -107,22 +131,45 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
 // Launch activation and gating kernel.
 // Use ACT_FIRST (bool) indicating whether to apply the activation function
 // first.
-#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                 \
-  int d = input.size(-1) / 2;                                            \
-  int64_t num_tokens = input.numel() / input.size(-1);                   \
-  dim3 grid(num_tokens);                                                 \
-  dim3 block(std::min(d, 1024));                                         \
-  if (num_tokens == 0) {                                                 \
-    return;                                                              \
-  }                                                                      \
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));      \
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();          \
-  VLLM_DISPATCH_FLOATING_TYPES(                                          \
-      input.scalar_type(), "act_and_mul_kernel", [&] {                   \
-        vllm::act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST>  \
-            <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),       \
-                                         input.data_ptr<scalar_t>(), d); \
-      });
+#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                                  \
+  int d = input.size(-1) / 2;                                                             \
+  int64_t num_tokens = input.numel() / input.size(-1);                                    \
+  if (num_tokens == 0) {                                                                  \
+    return;                                                                               \
+  }                                                                                       \
+  dim3 grid(num_tokens);                                                                  \
+  int cc_major = at::cuda::getCurrentDeviceProperties()->major;                           \
+  int arch_support_vec = cc_major < 10 ? 16 : 32;                                         \
+  int vec_size = arch_support_vec / at::elementSize(input.scalar_type());                 \
+  const bool use_vec = (d % vec_size == 0);                                               \
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));                       \
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();                           \
+  if (use_vec) {                                                                          \
+    dim3 block(std::min(d / vec_size, 1024));                                             \
+    if (cc_major >= 10) {                                                                 \
+      VLLM_DISPATCH_FLOATING_TYPES(                                                       \
+          input.scalar_type(), "act_and_mul_kernel", [&] {                                \
+            vllm::act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST, true, true>   \
+                <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                    \
+                                            input.data_ptr<scalar_t>(), d);               \
+          });                                                                             \
+    } else {                                                                              \
+      VLLM_DISPATCH_FLOATING_TYPES(                                                       \
+          input.scalar_type(), "act_and_mul_kernel", [&] {                                \
+            vllm::act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST, true, false>  \
+                <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                    \
+                                            input.data_ptr<scalar_t>(), d);               \
+          });                                                                             \
+    }                                                                                     \
+  } else {                                                                                \
+    dim3 block(std::min(d, 1024));                                                        \
+    VLLM_DISPATCH_FLOATING_TYPES(                                                         \
+        input.scalar_type(), "act_and_mul_kernel", [&] {                                  \
+          vllm::act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST, false>          \
+              <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                      \
+                                          input.data_ptr<scalar_t>(), d);                 \
+        });                                                                               \
+  }
 
 void silu_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
@@ -158,30 +205,35 @@ __device__ __forceinline__ T fatrelu_kernel(const T& x, const float threshold) {
   return (T)(f > threshold ? f : 0.0f);
 }
 
-template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&, const float)>
+template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&, const float), bool use_vec, bool use_256b = false>
 __global__ void act_and_mul_kernel_with_param(
     scalar_t* __restrict__ out, const scalar_t* __restrict__ input, const int d,
     const float param) {
-  constexpr int VEC_SIZE = 16 / sizeof(scalar_t);
+  constexpr int ARCH_MAX_VEC_SIZE = TypeTraits<use_256b>::ARCH_MAX_VEC_SIZE;
+  using vec_t = typename  TypeTraits<use_256b>::vec_t;
+  constexpr int VEC_SIZE = ARCH_MAX_VEC_SIZE / sizeof(scalar_t);
   const int64_t token_idx = blockIdx.x;
   const scalar_t* x_ptr = input + token_idx * 2 * d;
   const scalar_t* y_ptr = x_ptr + d;
   scalar_t* out_ptr = out + token_idx * d;
 
-  // Check alignment for 128-bit vectorized access
-  const bool aligned = is_16byte_aligned(x_ptr) && is_16byte_aligned(y_ptr) &&
-                       is_16byte_aligned(out_ptr);
-
-  if (aligned && d >= VEC_SIZE) {
-    // Fast path: 128-bit vectorized loop
-    const int4* x_vec = reinterpret_cast<const int4*>(x_ptr);
-    const int4* y_vec = reinterpret_cast<const int4*>(y_ptr);
-    int4* out_vec = reinterpret_cast<int4*>(out_ptr);
+  if constexpr (use_vec) {
+    // Fast path: 128-bit/256-bit vectorized loop
+    const vec_t* x_vec = reinterpret_cast<const vec_t*>(x_ptr);
+    const vec_t* y_vec = reinterpret_cast<const vec_t*>(y_ptr);
+    vec_t* out_vec = reinterpret_cast<vec_t*>(out_ptr);
     const int num_vecs = d / VEC_SIZE;
     const int vec_end = num_vecs * VEC_SIZE;
 
     for (int i = threadIdx.x; i < num_vecs; i += blockDim.x) {
-      int4 x = VLLM_LDG(&x_vec[i]), y = VLLM_LDG(&y_vec[i]), r;
+      vec_t x, y, r;
+      if constexpr (use_256b) {
+        x = x_vec[i];
+        y = y_vec[i];
+      } else {
+        x = VLLM_LDG(&x_vec[i]);
+        y = VLLM_LDG(&y_vec[i]);
+      }
       auto* xp = reinterpret_cast<scalar_t*>(&x);
       auto* yp = reinterpret_cast<scalar_t*>(&y);
       auto* rp = reinterpret_cast<scalar_t*>(&r);
@@ -190,10 +242,6 @@ __global__ void act_and_mul_kernel_with_param(
         rp[j] = ACT_FN(xp[j], param) * yp[j];
       }
       out_vec[i] = r;
-    }
-    // Scalar cleanup for remaining elements
-    for (int i = vec_end + threadIdx.x; i < d; i += blockDim.x) {
-      out_ptr[i] = ACT_FN(VLLM_LDG(&x_ptr[i]), param) * VLLM_LDG(&y_ptr[i]);
     }
   } else {
     // Scalar fallback for unaligned data or small d
@@ -276,20 +324,48 @@ __global__ void swigluoai_and_mul_kernel(
 
 }  // namespace vllm
 
-#define LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(KERNEL, PARAM)         \
-  int d = input.size(-1) / 2;                                           \
-  int64_t num_tokens = input.numel() / input.size(-1);                  \
-  dim3 grid(num_tokens);                                                \
-  dim3 block(std::min(d, 1024));                                        \
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));     \
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();         \
-  VLLM_DISPATCH_FLOATING_TYPES(                                         \
-      input.scalar_type(), "act_and_mul_kernel_with_param", [&] {       \
-        vllm::act_and_mul_kernel_with_param<scalar_t, KERNEL<scalar_t>> \
-            <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),      \
-                                         input.data_ptr<scalar_t>(), d, \
-                                         PARAM);                        \
-      });
+#define LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(KERNEL, PARAM)                           \
+  int d = input.size(-1) / 2;                                                             \
+  int64_t num_tokens = input.numel() / input.size(-1);                                    \
+  if (num_tokens == 0) {                                                                  \
+    return;                                                                               \
+  }                                                                                       \
+  dim3 grid(num_tokens);                                                                  \
+  int cc_major = at::cuda::getCurrentDeviceProperties()->major;                           \
+  int arch_support_vec = cc_major < 10 ? 16 : 32;                                         \
+  int vec_size = arch_support_vec / at::elementSize(input.scalar_type());                 \
+  const bool use_vec = (d % vec_size == 0);                                               \
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));                       \
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();                           \
+  if (use_vec) {                                                                          \
+    dim3 block(std::min(d / vec_size, 1024));                                             \
+    if (cc_major >= 10) {                                                                 \
+      VLLM_DISPATCH_FLOATING_TYPES(                                                       \
+          input.scalar_type(), "act_and_mul_kernel_with_param", [&] {                     \
+            vllm::act_and_mul_kernel_with_param<scalar_t, KERNEL<scalar_t>, true, true>   \
+                <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                    \
+                                            input.data_ptr<scalar_t>(), d,                \
+                                            PARAM);                                       \
+          });                                                                             \
+    } else {                                                                              \
+      VLLM_DISPATCH_FLOATING_TYPES(                                                       \
+          input.scalar_type(), "act_and_mul_kernel_with_param", [&] {                     \
+            vllm::act_and_mul_kernel_with_param<scalar_t, KERNEL<scalar_t>, true, false>  \
+                <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                    \
+                                            input.data_ptr<scalar_t>(), d,                \
+                                            PARAM);                                       \
+          });                                                                             \
+    }                                                                                     \
+  } else {                                                                                \
+    dim3 block(std::min(d, 1024));                                                        \
+    VLLM_DISPATCH_FLOATING_TYPES(                                                         \
+        input.scalar_type(), "act_and_mul_kernel_with_param", [&] {                       \
+          vllm::act_and_mul_kernel_with_param<scalar_t, KERNEL<scalar_t>, false>          \
+              <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                      \
+                                          input.data_ptr<scalar_t>(), d,                  \
+                                          PARAM);                                         \
+        });                                                                               \
+  }
 
 #define LAUNCH_SIGLUOAI_AND_MUL(KERNEL, ALPHA, LIMIT)                          \
   int d = input.size(-1) / 2;                                                  \
@@ -319,28 +395,32 @@ void swigluoai_and_mul(torch::Tensor& out,    // [..., d]
 namespace vllm {
 
 // Element-wise activation kernel template.
-template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&)>
+template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&), bool use_vec, bool use_256b = false>
 __global__ void activation_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., d]
     const int d) {
-  constexpr int VEC_SIZE = 16 / sizeof(scalar_t);
+  constexpr int ARCH_MAX_VEC_SIZE = TypeTraits<use_256b>::ARCH_MAX_VEC_SIZE;
+  using vec_t = typename  TypeTraits<use_256b>::vec_t;
+  constexpr int VEC_SIZE = ARCH_MAX_VEC_SIZE / sizeof(scalar_t);
   const int64_t token_idx = blockIdx.x;
   const scalar_t* in_ptr = input + token_idx * d;
   scalar_t* out_ptr = out + token_idx * d;
 
-  // Check alignment for 128-bit vectorized access
-  const bool aligned = is_16byte_aligned(in_ptr) && is_16byte_aligned(out_ptr);
-
-  if (aligned && d >= VEC_SIZE) {
-    // Fast path: 128-bit vectorized loop
-    const int4* in_vec = reinterpret_cast<const int4*>(in_ptr);
-    int4* out_vec = reinterpret_cast<int4*>(out_ptr);
+  if constexpr (use_vec) {
+    // Fast path: 128-bit/256-bit vectorized loop
+    const vec_t* in_vec = reinterpret_cast<const vec_t*>(in_ptr);
+    vec_t* out_vec = reinterpret_cast<vec_t*>(out_ptr);
     const int num_vecs = d / VEC_SIZE;
     const int vec_end = num_vecs * VEC_SIZE;
 
     for (int i = threadIdx.x; i < num_vecs; i += blockDim.x) {
-      int4 v = VLLM_LDG(&in_vec[i]), r;
+      vec_t v, r;
+      if constexpr (use_256b) {
+        v = in_vec[i];
+      } else {
+        v = VLLM_LDG(&in_vec[i]);
+      }
       auto* vp = reinterpret_cast<scalar_t*>(&v);
       auto* rp = reinterpret_cast<scalar_t*>(&r);
 #pragma unroll
@@ -348,10 +428,6 @@ __global__ void activation_kernel(
         rp[j] = ACT_FN(vp[j]);
       }
       out_vec[i] = r;
-    }
-    // Scalar cleanup for remaining elements
-    for (int i = vec_end + threadIdx.x; i < d; i += blockDim.x) {
-      out_ptr[i] = ACT_FN(VLLM_LDG(&in_ptr[i]));
     }
   } else {
     // Scalar fallback for unaligned data or small d
@@ -365,18 +441,42 @@ __global__ void activation_kernel(
 }  // namespace vllm
 
 // Launch element-wise activation kernel.
-#define LAUNCH_ACTIVATION_KERNEL(KERNEL)                                       \
-  int d = input.size(-1);                                                      \
-  int64_t num_tokens = input.numel() / d;                                      \
-  dim3 grid(num_tokens);                                                       \
-  dim3 block(std::min(d, 1024));                                               \
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));            \
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();                \
-  VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "activation_kernel", [&] { \
-    vllm::activation_kernel<scalar_t, KERNEL<scalar_t>>                        \
-        <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                 \
-                                     input.data_ptr<scalar_t>(), d);           \
-  });
+#define LAUNCH_ACTIVATION_KERNEL(KERNEL)                                                  \
+  int d = input.size(-1);                                                                 \
+  int64_t num_tokens = input.numel() / input.size(-1);                                    \
+  if (num_tokens == 0) {                                                                  \
+    return;                                                                               \
+  }                                                                                       \
+  dim3 grid(num_tokens);                                                                  \
+  int cc_major = at::cuda::getCurrentDeviceProperties()->major;                           \
+  int arch_support_vec = cc_major < 10 ? 16 : 32;                                         \
+  int vec_size = arch_support_vec / at::elementSize(input.scalar_type());                 \
+  const bool use_vec = (d % vec_size == 0);                                               \
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));                       \
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();                           \
+  if (use_vec) {                                                                          \
+    dim3 block(std::min(d / vec_size, 1024));                                             \
+    if (cc_major >= 10) {                                                                 \
+      VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "activation_kernel", [&] {        \
+        vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, true, true>                   \
+            <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                        \
+                                        input.data_ptr<scalar_t>(), d);                   \
+      });                                                                                 \
+    } else {                                                                              \
+      VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "activation_kernel", [&] {        \
+        vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, true, false>                  \
+            <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                        \
+                                        input.data_ptr<scalar_t>(), d);                   \
+      });                                                                                 \
+    }                                                                                     \
+  } else {                                                                                \
+    dim3 block(std::min(d, 1024));                                                        \
+    VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "activation_kernel", [&] {          \
+      vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, false>                          \
+          <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),                          \
+                                      input.data_ptr<scalar_t>(), d);                     \
+    });                                                                                   \
+  }
 
 namespace vllm {
 
