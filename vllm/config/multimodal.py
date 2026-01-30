@@ -146,6 +146,11 @@ class MultiModalConfig:
     Value sits in range [0;1) and determines fraction of media tokens
     from each video to be pruned.
     """
+    multimodal_tensor_ipc: Literal["msgspec", "torch"] = "msgspec"
+    """IPC (inter-process communication) method for multimodal tensors.
+    - "msgspec": Use msgspec serialization
+    - "torch": Use torch.multiprocessing shared memory for zero-copy IPC
+    Defaults to "msgspec". """
 
     @field_validator("limit_per_prompt", mode="before")
     @classmethod
