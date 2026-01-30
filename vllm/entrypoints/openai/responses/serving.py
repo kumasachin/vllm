@@ -788,7 +788,6 @@ class OpenAIServingResponses(OpenAIServing):
             ),
         )
 
-        # Extract prompt_token_ids if return_token_ids is requested
         prompt_token_ids: list[int] | None = None
         if request.return_token_ids:
             if isinstance(context, SimpleContext):
@@ -796,7 +795,6 @@ class OpenAIServingResponses(OpenAIServing):
                 if final_res is not None and final_res.prompt_token_ids is not None:
                     prompt_token_ids = final_res.prompt_token_ids
             elif isinstance(context, (HarmonyContext, ParsableContext)):
-                # Get from input_messages if available
                 if request.enable_response_messages and len(input_messages or []) > 0:
                     first_msg = input_messages[0]
                     if isinstance(first_msg, ResponseRawMessageAndToken):
