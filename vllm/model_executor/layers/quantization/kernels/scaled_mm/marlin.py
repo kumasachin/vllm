@@ -5,12 +5,14 @@ from collections.abc import Sequence
 
 import torch
 
+from vllm.model_executor.layers.batch_invariant import vllm_is_batch_invariant
 from vllm.model_executor.layers.quantization.kernels.scaled_mm.ScaledMMLinearKernel import (  # noqa: E501
     FP8ScaledMMLinearLayerConfig,
     FP8W8A16LinearKernel,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
     apply_fp8_marlin_linear,
+    get_marlin_input_dtype,
     is_fp8_marlin_supported,
     prepare_fp8_layer_for_marlin,
 )
@@ -25,20 +27,6 @@ class MarlinFP8ScaledMMLinearKernel(FP8W8A16LinearKernel):
     """
 
     @classmethod
-    def get_min_capability(cls) -> int:
-        return is_fp8_marlin_supported()
-
-    @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
-        per_tensor_weight_scales = c.weight_quant_key.scale.group_shape.is_per_tensor()
-        per_channel_weight_scales = (
-            c.weight_quant_key.scale.group_shape.is_per_channel()
-        )
-        if not (per_tensor_weight_scales or per_channel_weight_scales):
-            return False, "requires per tensor or per channel weight scales."
-        return True, None
-
-    @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
@@ -47,27 +35,26 @@ class MarlinFP8ScaledMMLinearKernel(FP8W8A16LinearKernel):
         # Check if platform supports FP8 Marlin
         if not is_fp8_marlin_supported():
             return False, "FP8 Marlin requires compute capability 8.0 or higher"
+        if vllm_is_batch_invariant():
+            return False, "FP8 Marlin not supported for batch invariant execution."
+        return True, None
 
+    @classmethod
+    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
     def __init__(
         self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
         super().__init__(c, layer_param_names)
-
-        self.per_tensor_weight_scales = (
-            c.weight_quant_key.scale.group_shape.is_per_tensor()
-        )
-        self.per_channel_weight_scales = (
-            c.weight_quant_key.scale.group_shape.is_per_channel()
-        )
+        self.marlin_input_dtype = get_marlin_input_dtype()
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         w_q, _, _, _ = self._get_layer_params(layer)
         weight = w_q.t()
         w_q_name, _, _, _ = self.layer_param_names
         replace_parameter(layer, w_q_name, weight.data)
-        prepare_fp8_layer_for_marlin(layer)
+        prepare_fp8_layer_for_marlin(layer, input_dtype=self.marlin_input_dtype)
         del layer.input_scale
 
     def apply_weights(
@@ -83,5 +70,6 @@ class MarlinFP8ScaledMMLinearKernel(FP8W8A16LinearKernel):
             workspace=layer.workspace,
             size_n=layer.output_size_per_partition,
             size_k=layer.input_size_per_partition,
+            input_dtype=self.marlin_input_dtype,
             bias=bias,
         )
