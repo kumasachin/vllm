@@ -404,6 +404,7 @@ class Fp8LinearMethod(LinearMethodBase):
             maybe_post_process_fp8_weight_block(layer)
         else:
             self.kernel.process_weights_after_loading(layer)
+        layer.input_scale = None
 
     def apply(
         self,
