@@ -103,6 +103,7 @@ from vllm.entrypoints.openai.responses.protocol import (
     ResponseCreatedEvent,
     ResponseInProgressEvent,
     ResponseInputOutputMessage,
+    ResponseRawMessageAndToken,
     ResponseReasoningPartAddedEvent,
     ResponseReasoningPartDoneEvent,
     ResponsesRequest,
@@ -521,6 +522,7 @@ class OpenAIServingResponses(OpenAIServing):
                 output=[],
                 status="queued",
                 usage=None,
+                prompt_token_ids=None,
             )
             async with self.response_store_lock:
                 self.response_store[response.id] = response
@@ -785,6 +787,21 @@ class OpenAIServingResponses(OpenAIServing):
                 ],
             ),
         )
+
+        # Extract prompt_token_ids if return_token_ids is requested
+        prompt_token_ids: list[int] | None = None
+        if request.return_token_ids:
+            if isinstance(context, SimpleContext):
+                final_res = context.final_output
+                if final_res is not None and final_res.prompt_token_ids is not None:
+                    prompt_token_ids = final_res.prompt_token_ids
+            elif isinstance(context, (HarmonyContext, ParsableContext)):
+                # Get from input_messages if available
+                if request.enable_response_messages and len(input_messages or []) > 0:
+                    first_msg = input_messages[0]
+                    if isinstance(first_msg, ResponseRawMessageAndToken):
+                        prompt_token_ids = first_msg.tokens
+
         response = ResponsesResponse.from_request(
             request,
             sampling_params,
@@ -795,6 +812,7 @@ class OpenAIServingResponses(OpenAIServing):
             output=output,
             status=status,
             usage=usage,
+            prompt_token_ids=prompt_token_ids,
         )
 
         if request.store:
@@ -2533,6 +2551,7 @@ class OpenAIServingResponses(OpenAIServing):
                 output=[],
                 status="in_progress",
                 usage=None,
+                prompt_token_ids=None,
             ).model_dump()
             yield _increment_sequence_number_and_return(
                 ResponseCreatedEvent(
