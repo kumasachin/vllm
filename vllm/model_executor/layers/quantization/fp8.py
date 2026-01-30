@@ -297,7 +297,7 @@ class Fp8LinearMethod(LinearMethodBase):
         self.block_quant = self.weight_block_size is not None
         self.act_q_static = self.quant_config.activation_scheme == "static"
 
-        if self.block_quant:
+        if self.block_quant and current_platform.has_device_capability(89):
             assert not self.act_q_static
             assert self.weight_block_size is not None
             self.cutlass_block_fp8_supported = cutlass_block_fp8_supported()
@@ -316,9 +316,11 @@ class Fp8LinearMethod(LinearMethodBase):
                 activation_quant_key = kFp8DynamicTokenSym
             else:
                 activation_quant_key = kFp8DynamicTensorSym
+            if self.block_quant:
+                weight_quant_key = kFp8Static128BlockSym
             self.kernel = init_fp8_linear_kernel(
                 activation_quant_key=activation_quant_key,
-                weight_quant_key=kFp8StaticTensorSym,
+                weight_quant_key=weight_quant_key,
                 out_dtype=torch.get_default_dtype(),
                 module_name=self.__class__.__name__,
             )
@@ -391,7 +393,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: Module) -> None:
         # TODO(rob): refactor block quant into separate class.
-        if self.block_quant:
+        if self.block_quant and current_platform.has_device_capability(89):
             assert not self.act_q_static
 
             weight, weight_scale_inv = process_fp8_weight_block_strategy(
@@ -412,7 +414,7 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self.block_quant:
+        if self.block_quant and current_platform.has_device_capability(89):
             assert self.weight_block_size is not None
 
             return self.w8a8_block_fp8_linear.apply(

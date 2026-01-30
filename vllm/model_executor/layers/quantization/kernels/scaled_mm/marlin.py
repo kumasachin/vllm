@@ -10,12 +10,20 @@ from vllm.model_executor.layers.quantization.kernels.scaled_mm.ScaledMMLinearKer
     FP8ScaledMMLinearLayerConfig,
     FP8W8A16LinearKernel,
 )
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    maybe_post_process_fp8_weight_block,
+    process_fp8_weight_block_strategy,
+)
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
     apply_fp8_marlin_linear,
     get_marlin_input_dtype,
     is_fp8_marlin_supported,
     prepare_fp8_layer_for_marlin,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Static128BlockSym,
+)
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
 
@@ -47,10 +55,24 @@ class MarlinFP8ScaledMMLinearKernel(FP8W8A16LinearKernel):
     ) -> None:
         super().__init__(c, layer_param_names)
         self.marlin_input_dtype = get_marlin_input_dtype()
+        self.block_quant = self.config.weight_quant_key in {kFp8Static128BlockSym}
+        self.size_k_first = not self.block_quant
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        prepare_fp8_layer_for_marlin(layer, input_dtype=self.marlin_input_dtype)
+        if self.block_quant:
+            weight, weight_scale_inv = process_fp8_weight_block_strategy(
+                layer.weight, layer.weight_scale_inv
+            )
+            # Update layer with new values
+            replace_parameter(layer, "weight", weight.data)
+            replace_parameter(layer, "weight_scale_inv", weight_scale_inv.data)
+        layer.input_scale = None
+        prepare_fp8_layer_for_marlin(
+            layer, self.size_k_first, input_dtype=self.marlin_input_dtype
+        )
         del layer.input_scale
+        if self.block_quant:
+            maybe_post_process_fp8_weight_block(layer)
 
     def apply_weights(
         self,
@@ -58,10 +80,14 @@ class MarlinFP8ScaledMMLinearKernel(FP8W8A16LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.block_quant:
+            weight_scale = layer.weight_scale_inv
+        else:
+            weight_scale = layer.weight_scale
         return apply_fp8_marlin_linear(
             input=x,
             weight=layer.weight,
-            weight_scale=layer.weight_scale,
+            weight_scale=weight_scale,
             workspace=layer.workspace,
             size_n=layer.output_size_per_partition,
             size_k=layer.input_size_per_partition,

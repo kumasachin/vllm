@@ -230,10 +230,7 @@ class FP8W8A16LinearKernel(FP8ScaledMMLinearKernel):
         super().__init__(c, layer_param_names)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        w_q, _, _, _ = self._get_layer_params(layer)
-        weight = w_q.t()
-        w_q_name, _, _, _ = self.layer_param_names
-        replace_parameter(layer, w_q_name, weight.data)
+        raise NotImplementedError
 
     def apply_weights(
         self,
